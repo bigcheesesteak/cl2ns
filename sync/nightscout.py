@@ -19,6 +19,11 @@ _LOGGER = logging.getLogger("cl2ns.nightscout")
 
 USER_AGENT = "cl2ns-sync-engine/1.0"
 DEDUP_RETENTION_HOURS = 25
+# CareLink marker timestamps are second-resolution and usually shift by about +-1 s between polls;
+# occasionally a whole poll comes back shifted by several seconds (4-6 s observed). A treatment with
+# the same type, amounts and notes within this window is the same event. Two genuine identical
+# boluses, BG readings or 5-minute auto-basal slots cannot occur this close together.
+WOBBLE_TOLERANCE_MS = 10000
 
 
 class NightscoutError(Exception):
@@ -157,8 +162,11 @@ class NightscoutUploader:
         self.hashed_secret = hashlib.sha1(api_secret.encode("utf-8")).hexdigest()
         self.data_dir = data_dir
         self.cache_file_path = os.path.join(data_dir, "ns_dedup_cache.json")
+        self.sent_file_path = os.path.join(data_dir, "ns_sent_treatments.json")
 
         self.fingerprints: dict[str, str] = {}
+        # Timestamp-free treatment key -> [[event epoch ms, sent-at ISO], ...]
+        self.sent_treatments: dict[str, list] = {}
         self._cache_loaded = False
         self._http_client = None
 
@@ -186,29 +194,35 @@ class NightscoutUploader:
         """Load persistent deduplication cache."""
         if self._cache_loaded:
             return
-        if not os.path.exists(self.cache_file_path):
-            self._cache_loaded = True
-            return
-
-        try:
-            async with aiofiles.open(self.cache_file_path, "r") as f:
-                self.fingerprints = json.loads(await f.read())
-            _LOGGER.debug(f"Loaded {len(self.fingerprints)} entries from dedup cache.")
-        except Exception as e:
-            _LOGGER.warning(f"Could not load dedup cache, starting fresh: {e}")
-            self.fingerprints = {}
+        if os.path.exists(self.cache_file_path):
+            try:
+                async with aiofiles.open(self.cache_file_path, "r") as f:
+                    self.fingerprints = json.loads(await f.read())
+                _LOGGER.debug(f"Loaded {len(self.fingerprints)} entries from dedup cache.")
+            except Exception as e:
+                _LOGGER.warning(f"Could not load dedup cache, starting fresh: {e}")
+                self.fingerprints = {}
+        if os.path.exists(self.sent_file_path):
+            try:
+                async with aiofiles.open(self.sent_file_path, "r") as f:
+                    self.sent_treatments = json.loads(await f.read())
+            except Exception as e:
+                _LOGGER.warning(f"Could not load sent-treatments cache, starting fresh: {e}")
+                self.sent_treatments = {}
         self._cache_loaded = True
 
     async def save_cache(self):
         """Atomically persist deduplication cache."""
         os.makedirs(self.data_dir, exist_ok=True)
-        tmp_file = self.cache_file_path + ".tmp"
-        try:
-            async with aiofiles.open(tmp_file, "w") as f:
-                await f.write(json.dumps(self.fingerprints))
-            os.replace(tmp_file, self.cache_file_path)
-        except Exception as e:
-            _LOGGER.warning(f"Failed saving dedup cache: {e}")
+        for path, payload in ((self.cache_file_path, self.fingerprints),
+                              (self.sent_file_path, self.sent_treatments)):
+            tmp_file = path + ".tmp"
+            try:
+                async with aiofiles.open(tmp_file, "w") as f:
+                    await f.write(json.dumps(payload))
+                os.replace(tmp_file, path)
+            except Exception as e:
+                _LOGGER.warning(f"Failed saving dedup cache {path}: {e}")
 
     def purge_expired_cache(self):
         """Purge fingerprints older than retention window."""
@@ -221,6 +235,87 @@ class NightscoutUploader:
             except Exception:
                 pass
         self.fingerprints = fresh_map
+
+        fresh_sent = {}
+        for key, events in self.sent_treatments.items():
+            kept = []
+            for event in events:
+                try:
+                    if datetime.fromisoformat(event[1]) > cutoff:
+                        kept.append(event)
+                except Exception:
+                    pass
+            if kept:
+                fresh_sent[key] = kept
+        self.sent_treatments = fresh_sent
+
+    @staticmethod
+    def _treatment_key(entry: dict) -> str:
+        """Timestamp-free identity of a treatment: type, amounts and notes.
+
+        Numbers are normalised (Nightscout returns 125 for a posted 125.0) so that records read
+        back from Nightscout produce the same key as the ones built locally.
+        """
+        def norm(value) -> str:
+            if value is None:
+                return ""
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return repr(float(value))
+            return str(value)
+
+        fields = (
+            norm(entry.get("eventType")),
+            norm(entry.get("carbs")),
+            norm(entry.get("insulin")),
+            norm(entry.get("absolute")),
+            norm(entry.get("duration")),
+            norm(entry.get("glucose")),
+            norm(entry.get("notes")),
+        )
+        return hashlib.sha256("|".join(fields).encode("utf-8")).hexdigest()
+
+    def _sent_within_tolerance(self, entry: dict) -> bool:
+        """True if the same treatment was already sent with a timestamp within the wobble window."""
+        epoch_ms = entry.get("timestamp")
+        if not isinstance(epoch_ms, (int, float)):
+            return False
+        for sent_ms, _ in self.sent_treatments.get(self._treatment_key(entry), []):
+            if abs(sent_ms - epoch_ms) <= WOBBLE_TOLERANCE_MS:
+                return True
+        return False
+
+    def _remember_sent(self, entry: dict, sent_iso: str):
+        epoch_ms = entry.get("timestamp")
+        if isinstance(epoch_ms, (int, float)):
+            self.sent_treatments.setdefault(self._treatment_key(entry), []).append([int(epoch_ms), sent_iso])
+
+    async def _exists_in_nightscout(self, client: httpx.AsyncClient, entry: dict) -> bool:
+        """Ask Nightscout for the same treatment within the wobble window (covers a lost local cache).
+
+        On any error, returns False so the treatment is posted as before.
+        """
+        epoch_ms = entry.get("timestamp")
+        if not isinstance(epoch_ms, (int, float)):
+            return False
+
+        def iso_utc(ms: float) -> str:
+            return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+        params = {
+            "find[eventType]": entry.get("eventType", ""),
+            "find[created_at][$gte]": iso_utc(epoch_ms - WOBBLE_TOLERANCE_MS),
+            "find[created_at][$lte]": iso_utc(epoch_ms + WOBBLE_TOLERANCE_MS),
+            "count": 20,
+        }
+        try:
+            resp = await client.get(f"{self.url}/api/v1/treatments.json", params=params)
+            if resp.status_code != 200:
+                return False
+            key = self._treatment_key(entry)
+            return any(self._treatment_key(t) == key for t in resp.json() or [])
+        except Exception as e:
+            _LOGGER.debug(f"Nightscout duplicate lookup failed, posting anyway: {e}")
+            return False
 
     def _compute_fingerprint(self, entry: dict, endpoint: str) -> str:
         """Calculate SHA-256 hash of key entry attributes."""
@@ -269,9 +364,15 @@ class NightscoutUploader:
         target_url = f"{self.url}/api/v1/{endpoint}"
         to_upload = []
 
+        now_iso = datetime.now(timezone.utc).isoformat()
+
         for item in items:
             fp = self._compute_fingerprint(item, endpoint)
             if fp and fp in self.fingerprints:
+                continue
+            if endpoint == "treatments" and self._sent_within_tolerance(item):
+                if fp:
+                    self.fingerprints[fp] = now_iso
                 continue
             to_upload.append((item, fp))
 
@@ -280,15 +381,22 @@ class NightscoutUploader:
             return 0, skipped
 
         uploaded = 0
-        now_iso = datetime.now(timezone.utc).isoformat()
 
         for item, fp in to_upload:
+            if endpoint == "treatments" and await self._exists_in_nightscout(client, item):
+                skipped += 1
+                if fp:
+                    self.fingerprints[fp] = now_iso
+                self._remember_sent(item, now_iso)
+                continue
             try:
                 resp = await client.post(target_url, json=item)
                 if resp.status_code in (200, 201):
                     uploaded += 1
                     if fp:
                         self.fingerprints[fp] = now_iso
+                    if endpoint == "treatments":
+                        self._remember_sent(item, now_iso)
                 else:
                     _LOGGER.error(f"Nightscout {endpoint} upload error HTTP {resp.status_code}: {resp.text}")
             except httpx.RequestError as e:
@@ -633,7 +741,9 @@ class NightscoutUploader:
                 except Exception as e:
                     _LOGGER.debug(f"Skipping unparseable alarm: {e}")
 
-        # 4. Merge meals and boluses that occur at the exact same timestamp
+        # 4. Merge meals and boluses that occur at the same timestamp. A meal and its bolus can be
+        # stamped up to a second or two apart, so a carbs-only and an insulin-only record within
+        # WOBBLE_TOLERANCE_MS are merged as well.
         merged = {}
         for t in treatments:
             bucket = (
@@ -642,6 +752,8 @@ class NightscoutUploader:
                 else "MEAL_BOLUS"
             )
             key = f"{bucket}_{t['created_at']}"
+            if key not in merged and bucket == "MEAL_BOLUS":
+                key = self._find_meal_bolus_partner(merged, t) or key
             if key not in merged:
                 merged[key] = t
             else:
@@ -661,6 +773,27 @@ class NightscoutUploader:
                 merged[key]["eventType"] = "Meal Bolus"
 
         return list(merged.values())
+
+    @staticmethod
+    def _find_meal_bolus_partner(merged: dict, t: dict) -> str | None:
+        """Key of the complementary record within the wobble window: a meal (Carb Correction) for a
+        user bolus (Bolus Wizard) or the other way round. Auto-corrections are never merged here."""
+        pair = {"Carb Correction": "Bolus Wizard", "Bolus Wizard": "Carb Correction"}
+        partner_type = pair.get(t.get("eventType"))
+        if not partner_type:
+            return None
+        has_carbs, has_insulin = t.get("carbs", 0) > 0, t.get("insulin", 0) > 0
+        if has_carbs == has_insulin:
+            return None
+        for key, other in merged.items():
+            if not key.startswith("MEAL_BOLUS_") or other.get("eventType") != partner_type:
+                continue
+            if abs(other.get("timestamp", 0) - t.get("timestamp", 0)) > WOBBLE_TOLERANCE_MS:
+                continue
+            other_carbs, other_insulin = other.get("carbs", 0) > 0, other.get("insulin", 0) > 0
+            if (has_carbs and other_insulin and not other_carbs) or (has_insulin and other_carbs and not other_insulin):
+                return key
+        return None
 
     @staticmethod
     def parse_device_settings_pdf(pdf_bytes: bytes, tz_name: str) -> dict | None:
