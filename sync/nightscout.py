@@ -19,9 +19,11 @@ _LOGGER = logging.getLogger("cl2ns.nightscout")
 
 USER_AGENT = "cl2ns-sync-engine/1.0"
 DEDUP_RETENTION_HOURS = 25
-# CareLink marker timestamps are second-resolution and can shift by about +-1 s between polls.
-# A treatment with the same type, amounts and notes within this window is the same event.
-WOBBLE_TOLERANCE_MS = 3000
+# CareLink marker timestamps are second-resolution and usually shift by about +-1 s between polls;
+# occasionally a whole poll comes back shifted by several seconds (4-6 s observed). A treatment with
+# the same type, amounts and notes within this window is the same event. Two genuine identical
+# boluses, BG readings or 5-minute auto-basal slots cannot occur this close together.
+WOBBLE_TOLERANCE_MS = 10000
 
 
 class NightscoutError(Exception):

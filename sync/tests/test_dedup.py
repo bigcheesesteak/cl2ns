@@ -97,6 +97,21 @@ class DedupTest(unittest.TestCase):
             self.poll(up, [auto_basal(f"03:14:{second}", 0.05)])
         self.assertEqual(self.ns.posts, 1)
 
+    def test_whole_poll_shifted_by_seconds_is_not_reposted(self):
+        # Observed once: every marker in a poll came back 4-6 s earlier than before.
+        up = self.uploader()
+        self.poll(up, [meal("15:58:13", 70), bolus("15:58:13", 7.0), auto_basal("15:39:48", 0.025),
+                       marker("BG_READING", "15:14:58", unitValue=112)])
+        self.poll(up, [meal("15:58:09", 70), bolus("15:58:09", 7.0), auto_basal("15:39:44", 0.025),
+                       marker("BG_READING", "15:14:52", unitValue=112)])
+        self.assertEqual(self.ns.posts, 3)
+
+    def test_identical_bolus_beyond_window_is_posted(self):
+        up = self.uploader()
+        self.poll(up, [bolus("12:00:00", 1.0)])
+        self.poll(up, [bolus("12:00:00", 1.0), bolus("12:00:15", 1.0)])
+        self.assertEqual(self.ns.posts, 2)
+
     def test_identical_events_minutes_apart_are_both_posted(self):
         up = self.uploader()
         self.poll(up, [auto_basal("03:14:47", 0.05), auto_basal("03:19:47", 0.05)])
